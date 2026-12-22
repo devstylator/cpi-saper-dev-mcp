@@ -10,7 +10,7 @@ import {
 } from '@cpi-saper-dev-mcp/core';
 import type { Config } from '@cpi-saper-dev-mcp/core';
 import { tokenStoreOf, type ToolContext } from './context.js';
-import { audit, Declined } from './safety.js';
+import { askUser, audit, Declined } from './safety.js';
 
 export const rulesOf = (ctx: ToolContext) => loadVersioningRules(ctx.config.versioning.rules);
 
@@ -44,8 +44,7 @@ export async function askVersion(server: McpServer, config: Config, tenant: Tena
   }
   const version = agent.version ?? p.hint.version;
   const comment = agent.comment ?? defaultComment(p);
-  const r = await server.server.elicitInput({
-    mode: 'form',
+  const r = await askUser(server, config, {
     message: `${intro}\nLast version: ${p.lastVersion ?? '(none)'}. Hint: ${p.hint.part} (${p.hint.reasons.join('; ')}).\n` +
       `${p.changes.slice(0, 25).join('\n')}${p.changes.length > 25 ? `\n… ${p.changes.length - 25} more lines` : ''}`,
     requestedSchema: {
@@ -56,7 +55,7 @@ export async function askVersion(server: McpServer, config: Config, tenant: Tena
       },
       required: ['version', 'comment'],
     },
-  });
+  }, 'the upload');
   if (r.action !== 'accept') {
     throw new Declined(r.action === 'decline' ? `the user declined: nothing was uploaded to ${tenant.name}` : 'the user closed the question without deciding: nothing was uploaded');
   }

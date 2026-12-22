@@ -11,15 +11,23 @@ const config = (confirm?: string[]) => parseConfig({ tenants: { t: { apiKey: 'k'
   join(mkdtempSync(join(tmpdir(), 'cpi-safety-')), 'config.json'));
 
 // Stand-in for the SDK server: client capabilities and the user's answer
-function fakeServer(elicitation: boolean, answer?: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }) {
+// (a person needs time to answer: "delay"; "fail" makes the request throw, like the SDK's timeout)
+function fakeServer(elicitation: boolean, answer?: { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> },
+  { delay = 450, fail }: { delay?: number; fail?: string } = {}) {
   const asked: string[] = [];
+  const timeouts: Array<number | undefined> = [];
   const server = {
     server: {
       getClientCapabilities: () => (elicitation ? { elicitation: {} } : {}),
-      elicitInput: async (p: { message: string }) => { asked.push(p.message); return answer!; },
+      elicitInput: async (p: { message: string }, o?: { timeout?: number }) => {
+        asked.push(p.message); timeouts.push(o?.timeout);
+        if (fail) throw new Error(fail);
+        await new Promise((r) => setTimeout(r, delay));
+        return answer!;
+      },
     },
   } as unknown as McpServer;
-  return { server, asked };
+  return { server, asked, timeouts };
 }
 
 test('confirmAction: not configured -> no question', async () => {
@@ -42,6 +50,14 @@ test('confirmAction: accept returns the form values; decline and cancel stop the
   await assert.rejects(confirmAction(fakeServer(true, { action: 'cancel' }).server, config(), 'deploy', 'Deploy?'), /closed the question without deciding/);
   // an empty confirm list means: never ask
   assert.deepEqual(await confirmAction(fakeServer(false).server, config([]), 'push', 'Push?'), {});
+});
+
+test('confirmAction: a decline nobody could give that fast, and a dialog left unanswered, say what really happened', async () => {
+  await assert.rejects(confirmAction(fakeServer(true, { action: 'decline' }, { delay: 0 }).server, config(), 'push', 'Push?'),
+    (e: Error) => e instanceof Declined && /answered "decline" at once, without showing the question.*claudeCode\.useTerminal/.test(e.message));
+  const slow = fakeServer(true, undefined, { fail: 'MCP error -32001: Request timed out' });
+  await assert.rejects(confirmAction(slow.server, config(), 'push', 'Push?'), /not answered within 600 s \(or the client did not show it\): push was not done/);
+  assert.deepEqual(slow.timeouts, [600_000], 'the dialog may stay open 10 minutes by default, not the SDK\'s 60 s');
 });
 
 test('audit: one JSON line per change', () => {

@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { zipSync } from 'fflate';
-import { collectionScripts, iflowFromZip, localChanges, locateIflow, unzipEntries, withCollectionVersion, Workspace, describe } from '../dist/index.js';
+import { collectionScripts, iflowFromZip, localChanges, locateIflow, manifestChangedBeyondVersion, unzipEntries, withCollectionVersion, Workspace, describe } from '../dist/index.js';
 
 const FIXTURES = join(import.meta.dirname, 'fixtures');
 
@@ -106,4 +106,19 @@ test('script collection: the version goes into Bundle-Version and Provide-Capabi
   assert.match(next, /^Provide-Capability: scriptcollection\.Z01_SC01_Probe;version:Version="1\.1\.0"$/m);
   assert.match(next, /^Origin-Bundle-Name: Z01 SC01 Probe$/m);
   assert.deepEqual(collectionScripts(zip), ['ProbeUtil.groovy']);
+});
+
+test('manifest: wrapping, line endings and trailing empty lines are no change; Bundle-Version alone is set by the push', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cpi-mf-'));
+  const lf = 'Manifest-Version: 1.0\nBundle-Version: 1.0.4\nRequire-Capability: scriptcollection.SC_A;resolution:=optional;bundleType:String="ScriptCollection"\n\n';
+  // the tenant's copy: CRLF, wrapped at 72, one more empty line (tester report: 2132 vs 2134 bytes)
+  const tenant = 'Manifest-Version: 1.0\r\nBundle-Version: 1.0.4\r\nRequire-Capability: scriptcollection.SC_A;resolution:=optional;bundleTyp\r\n e:String="ScriptCollection"\r\n\r\n\r\n';
+  const zip = zipSync({ 'META-INF/MANIFEST.MF': new TextEncoder().encode(tenant) });
+  mkdirSync(join(dir, 'META-INF'));
+  writeFileSync(join(dir, 'META-INF', 'MANIFEST.MF'), lf);
+  assert.deepEqual(localChanges(dir, zip), []);
+  assert.equal(manifestChangedBeyondVersion(lf, lf.replace('1.0.4', '1.0.5')), false);
+  assert.equal(manifestChangedBeyondVersion(lf, lf.replace('SC_A', 'SC_B')), true);
+  writeFileSync(join(dir, 'META-INF', 'MANIFEST.MF'), lf.replace('SC_A', 'SC_B'));
+  assert.deepEqual(localChanges(dir, zip), ['META-INF/MANIFEST.MF']);
 });

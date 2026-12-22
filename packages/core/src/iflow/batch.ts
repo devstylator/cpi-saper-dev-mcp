@@ -166,7 +166,14 @@ export function applyEdits(doc: Document, ops: EditOp[], catalog: Catalog, effec
           const cname = parseVariant(key).cname ?? '';
           if (op.scriptCollection) {
             if (!SCRIPT_STEPS.has(cname)) throw new Error('"scriptCollection" applies to Groovy Script and JavaScript steps only');
-            if (!properties.script || properties.script.includes('/')) throw new Error(`a script from collection ${op.scriptCollection} needs settings.script: its file name in the collection, e.g. "Utils.groovy"`);
+            const v2 = cname === 'GroovyScript' && version.startsWith('2.');
+            const name = properties.script?.replace(/^v2\//, '') ?? '';
+            if (!name || name.includes('/') || (!v2 && properties.script!.startsWith('v2/'))) {
+              throw new Error(`a script from collection ${op.scriptCollection} needs settings.script: its file name in the collection, e.g. "Utils.groovy"`);
+            }
+            // measured (tester report): a Groovy Script 2.x step reads a collection's script from its script/v2/ folder
+            // too ("Script file not found: v2/<name>"); the designer writes "v2/<name>" for it
+            properties.script = v2 ? `v2/${name}` : name;
             properties.scriptBundleId = op.scriptCollection;
           }
           if (cname === 'NonLoopingProcess' || cname === 'LoopingProcess') {
@@ -181,7 +188,7 @@ export function applyEdits(doc: Document, ops: EditOp[], catalog: Catalog, effec
               properties.expressionType = op.loop.expressionType === 'XML' ? 'XML' : 'Non XML';
             }
           } else if (op.process || op.loop) throw new Error('"process" and "loop" apply to Process Call and Looping Process Call steps only');
-          if (cname === 'GroovyScript' && version.startsWith('2.') && properties.script && !op.scriptCollection && !properties.script.startsWith('v2/')) {
+          if (cname === 'GroovyScript' && version.startsWith('2.') && properties.script && !properties.script.startsWith('v2/')) {
             throw new Error(`a Groovy Script ${version} step takes its script from script/v2/: use settings.script "v2/${properties.script}" (and put the file there)`);
           }
           if (SCRIPT_STEPS.has(cname) && !properties.script) {

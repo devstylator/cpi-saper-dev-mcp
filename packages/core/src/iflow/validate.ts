@@ -1,6 +1,7 @@
 // Structural checks an agent gets as feedback before anything reaches the tenant.
 import type { Document, Element, Node } from '@xmldom/xmldom';
 import { ADAPTER_INTO_STEP, adapterMisfit } from './adapter-fit.js';
+import { manifestLongLines } from './model.js';
 import { byTag, children, decodeTable, NS, parseVariant, readProps, resourceRefs, serializeIflw, type Props } from './model.js';
 
 export interface Issue { severity: 'error' | 'warning'; code: string; msg: string }
@@ -13,6 +14,8 @@ export interface ValidateContext {
   resourceFiles?: Set<string>;
   /** parameter names declared in parameters.propdef (enables the undeclared-parameter check) */
   declaredParameters?: Set<string>;
+  /** text of META-INF/MANIFEST.MF (enables the manifest format check) */
+  manifest?: string;
 }
 
 /**
@@ -39,6 +42,12 @@ const NEEDS_ADAPTER: Record<string, { what: string; severity: Issue['severity'] 
   PollEnrich: { what: 'a sender adapter to poll from', severity: 'warning' },
 };
 
+/**
+ * Errors of an iFlow that is still being built (a new local process before its first step): iflow_edit allows them,
+ * since the next edit fixes them, but cpi_push refuses them, so no version is made that SAP's model check rejects
+ */
+export const WORK_IN_PROGRESS = new Set(['EMPTY_PROCESS']);
+
 /** Issues the tenant reports only at deploy: they do not block edits or uploads, which the tenant accepts */
 export const DEPLOY_CHECKS = new Set(['MISSING_SETTING', 'NO_ADAPTER', 'INVALID_SETTING']);
 
@@ -48,7 +57,7 @@ const HTTP_RECEIVER_AUTH = ['None', 'Basic', 'Client Certificate', 'Principal Pr
 /** Sender authorization values the tenant accepts (observed: None and Basic are refused at deploy) */
 const SENDER_AUTH = new Set(['RoleBased', 'ClientCertificate']);
 
-export function validate(doc: Document, { resourceFiles, declaredParameters }: ValidateContext = {}): Issue[] {
+export function validate(doc: Document, { resourceFiles, declaredParameters, manifest }: ValidateContext = {}): Issue[] {
   const issues: Issue[] = [];
   const add = (severity: Issue['severity'], code: string, msg: string) => issues.push({ severity, code, msg });
   const index = new Map<string, Element>();
@@ -149,8 +158,20 @@ export function validate(doc: Document, { resourceFiles, declaredParameters }: V
     }
     // measured by a tester: a Groovy step 2.x finds its script only under script/v2/ ("Script file '…' not found")
     const version = parseVariant(p.cmdVariantUri).version ?? '';
-    if (cname === 'GroovyScript' && version.startsWith('2.') && p.script && !p.scriptBundleId?.trim() && !p.script.startsWith('v2/')) {
-      add('error', 'INVALID_SETTING', `${label}: a Groovy Script ${version} step takes its script from script/v2/; set script to "v2/${p.script}" and move the file there`);
+    // measured (tester report): SAP's model check refuses a General Splitter XPath that does not start with / or //, or
+    // has predicates, attributes or wildcards ("/Suppliers/*" was refused)
+    // (an externalized {{parameter}} or a ${...} expression is checked by the tenant with its configured value)
+    if (p.activityType === 'Splitter' && p.exprType === 'XPath' && p.splitExprValue?.trim() && !/\{\{|\$\{/.test(p.splitExprValue)) {
+      const x = p.splitExprValue.trim();
+      const why = !x.startsWith('/') ? 'it must start with / or //' : /\[/.test(x) ? 'predicates ([...]) are not supported'
+        : /@/.test(x) ? 'attributes (@...) are not supported' : /\*/.test(x) ? 'wildcards (*) are not supported' : '';
+      if (why) add('error', 'INVALID_SETTING', `${label}: split XPath "${x}": ${why} (SAP's model check refuses it); name the element to split at, e.g. "//Supplier"`);
+    }
+    // also for a script from a collection (tester report: "Script file not found: v2/<name>" at runtime)
+    if (cname === 'GroovyScript' && version.startsWith('2.') && p.script && !p.script.startsWith('v2/')) {
+      add('error', 'INVALID_SETTING', p.scriptBundleId?.trim()
+        ? `${label}: a Groovy Script ${version} step reads script collection ${p.scriptBundleId.trim()}'s scripts from script/v2/ too; set script to "v2/${p.script}" and put the file under script/v2/ of the collection, or use Groovy Script 1.x (Groovy 2.4) for a script in script/`
+        : `${label}: a Groovy Script ${version} step takes its script from script/v2/; set script to "v2/${p.script}" and move the file there`);
     }
     // a header or property name starting with a digit or holding spaces is refused by SAP's model check (tester report)
     for (const table of ['headerTable', 'propertyTable'] as const) {
@@ -209,7 +230,33 @@ export function validate(doc: Document, { resourceFiles, declaredParameters }: V
       if (!declaredParameters.has(p!)) add('warning', 'UNDECLARED_PARAMETER', `{{${p}}} missing in parameters.propdef`);
     }
   }
+  // tester report: an asynchronous SAP proxy (/sap/bc/srt/xip/) with reliable messaging refuses a plain SOAP 1.x call
+  // ("Reliable messaging (RM) configured, but no Message ID"); the "SAP RM" variant sends the message ID
+  for (const mf of messageFlows) {
+    const p = readProps(mf);
+    if (/cname::sap:SOAP\//.test(p.cmdVariantUri ?? '') && /mp::SOAP 1\.x/.test(p.cmdVariantUri ?? '') && /\/sap\/bc\/srt\/xip\//.test(p.address ?? '')) {
+      add('warning', 'SOAP_RM', `${mf.getAttribute('id')} (${mf.getAttribute('name') ?? ''}): ${p.address} is an asynchronous SAP proxy, which usually needs the "SAP RM" variant of the SOAP adapter (message ID); with SOAP 1.x the receiver may refuse the call`);
+    }
+  }
+
+  // measured (tester report): a local integration process needs at least one step that does something; Start -> End is
+  // refused ("must have at least one flow step"), and so is a Content Modifier without headers, properties or body
+  // ("cannot have an empty sequence")
+  for (const proc of byTag(doc, 'process').filter((x) => readProps(x).processType === 'directCall')) {
+    const steps = [...children(proc, 'callActivity'), ...children(proc, 'serviceTask'), ...children(proc, 'exclusiveGateway'), ...children(proc, 'parallelGateway')];
+    const rows = (v?: string) => { const r = v ? decodeTable(v) : []; return Array.isArray(r) ? r.length : 0; };
+    const doesSomething = (el: Element) => {
+      const p = readProps(el);
+      return p.activityType !== 'Enricher' || !!p.wrapContent?.trim() || rows(p.headerTable) > 0 || rows(p.propertyTable) > 0;
+    };
+    const name = `${proc.getAttribute('id')} (${proc.getAttribute('name') ?? ''})`;
+    if (!steps.length) add('error', 'EMPTY_PROCESS', `${name}: a local integration process needs at least one flow step (SAP's model check refuses Start -> End)`);
+    else if (!steps.some(doesSomething)) add('error', 'EMPTY_PROCESS', `${name}: its only steps are Content Modifiers without headers, properties or body; SAP's model check refuses it as an empty sequence`);
+  }
   diagramIssues(doc).forEach((m) => add('warning', 'DIAGRAM', m));
+  // measured (tester report): an iFlow upload whose manifest has a line over 72 bytes is refused ("line too long")
+  const long = manifest !== undefined ? manifestLongLines(manifest) : [];
+  if (long.length) add('error', 'MANIFEST_FORMAT', `META-INF/MANIFEST.MF: line ${long.join(', ')} longer than 72 bytes; the tenant refuses the upload ("line too long"). Wrap it as JAR manifests do (continuation lines start with one space)`);
   return issues;
 }
 

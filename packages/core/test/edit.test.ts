@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  applyEdits, byTag, children, CpiClient, describe, mappingSettings, NS, cronFields, scheduleConfigValue, scheduleTable, scriptCollectionRefs, zoneLabel, textconv, withCollectionRequirements, diffIflows, findElement, groovyVersionOf, insertStepAfter, loadCatalog, locateIflow,
+  applyEdits, byTag, children, CpiClient, describe, mappingSettings, NS, cronFields, scheduleConfigValue, scheduleTable, scriptCollectionRefs, zoneLabel, textconv, withCollectionRequirements, manifestLongLines, formatManifest, WORK_IN_PROGRESS, diffIflows, findElement, groovyVersionOf, insertStepAfter, loadCatalog, locateIflow,
   mappingText, parseIflw, readMapping, readProps, removeStep, runScript, runXslt, serializeIflw, validate,
 } from '../dist/index.js';
 
@@ -577,13 +577,65 @@ test('script collection reference: insert_step scriptCollection, manifest requir
   // the designer's line (measured), kept when it is already right; other capabilities stay; removed when unused
   const designer = 'Manifest-Version: 1.0\nBundle-Version: 1.4.2\nRequire-Capability: scriptcollection.Z01_SC01_Probe;resolution:=optional\n ;bundleType:String="ScriptCollection";source:String="reference"\n\n';
   const expected = 'Require-Capability: scriptcollection.Z01_SC01_Probe;resolution:=optional;bundleType:String="ScriptCollection";source:String="reference"';
-  assert.ok(withCollectionRequirements(designer, ['Z01_SC01_Probe']).includes(expected));
-  const added = withCollectionRequirements('Manifest-Version: 1.0\nBundle-Version: 1.0.0\n\n', ['B', 'A', 'B']);
+  const flat = (m: string) => m.replace(/\r\n/g, '\n').replace(/\n /g, '');
+  assert.ok(flat(withCollectionRequirements(designer, ['Z01_SC01_Probe'])).includes(expected));
+  const added = flat(withCollectionRequirements('Manifest-Version: 1.0\nBundle-Version: 1.0.0\n\n', ['B', 'A', 'B']));
   assert.match(added, /^Require-Capability: scriptcollection\.A;.*,scriptcollection\.B;resolution:=optional;bundleType:String="ScriptCollection";source:String="reference"$/m);
-  const mixed = withCollectionRequirements('Require-Capability: osgi.ee;filter:="(osgi.ee=JavaSE)",scriptcollection.Old;resolution:=optional\n', ['New']);
+  const mixed = flat(withCollectionRequirements('Require-Capability: osgi.ee;filter:="(osgi.ee=JavaSE)",scriptcollection.Old;resolution:=optional\n', ['New']));
   assert.match(mixed, /^Require-Capability: osgi\.ee;filter:="\(osgi\.ee=JavaSE\)",scriptcollection\.New;/m);
   assert.doesNotMatch(mixed, /scriptcollection\.Old/);
   assert.doesNotMatch(withCollectionRequirements(designer, []), /Require-Capability/);
+
+  // JAR format (tester report: an unwrapped 1,900-character Import-Package line was refused, "line too long")
+  const longImport = `Import-Package: ${Array.from({ length: 60 }, (_, i) => `com.sap.package${i}`).join(',')}`;
+  const written = withCollectionRequirements(`Manifest-Version: 1.0\n${longImport}\nBundle-Version: 1.0.0\n`, ['SC_Long_Collection_Name']);
+  assert.deepEqual(manifestLongLines(written), []);
+  assert.ok(written.split('\r\n').every((l, i) => i === 0 || !l || l.startsWith(' ') || /^[A-Za-z-]+: /.test(l)), 'continuations start with a space');
+  assert.match(written, /\r\n\r\n$/);
+  assert.ok(!/[^\r]\n/.test(written), 'CRLF only');
+  assert.equal(flat(written).includes(longImport), true, 'nothing lost when wrapping');
+  assert.deepEqual(manifestLongLines(`${longImport}\n`), [1]);
+  // unicode stays whole: wrapping counts bytes but never splits a character
+  assert.ok(flat(formatManifest([`X-Name: ${'ż'.repeat(80)}`])).includes('ż'.repeat(80)));
+});
+
+test('tester report checks: 2.x scripts from a collection under v2/, splitter XPath, manifest line length, SAP RM hint', () => {
+  // a Groovy Script 2.x step reads a collection's script from script/v2/ (runtime: "Script file not found: v2/<name>")
+  const v2 = fresh();
+  const log = applyEdits(v2, [{ op: 'insert_step', after: 'CallActivity_10', type: 'Groovy Script', version: '2.0.0', scriptCollection: 'SC_X', settings: { script: 'Norm.groovy' } }], catalog);
+  const id = log[0]!.match(/inserted (\S+)/)![1]!;
+  assert.deepEqual([readProps(findElement(v2, id)).script, readProps(findElement(v2, id)).scriptBundleId], ['v2/Norm.groovy', 'SC_X']);
+  const v1 = fresh();
+  const id1 = applyEdits(v1, [{ op: 'insert_step', after: 'CallActivity_10', type: 'Groovy Script', version: '1.1.2', scriptCollection: 'SC_X', settings: { script: 'Norm.groovy' } }], catalog)[0]!.match(/inserted (\S+)/)![1]!;
+  assert.equal(readProps(findElement(v1, id1)).script, 'Norm.groovy', '1.x keeps script/');
+  assert.throws(() => applyEdits(fresh(), [{ op: 'insert_step', after: 'CallActivity_10', type: 'Groovy Script', version: '1.1.2', scriptCollection: 'SC_X', settings: { script: 'v2/Norm.groovy' } }], catalog), /needs settings\.script: its file name/);
+  // an existing 2.x step without v2/ (as the old version wrote it) is an error
+  applyEdits(v2, [{ op: 'set', element: id, settings: { script: 'Norm.groovy' } }], catalog);
+  assert.match(validate(v2).map((i) => i.msg).join(), /reads script collection SC_X's scripts from script\/v2\/ too; set script to "v2\/Norm\.groovy"/);
+
+  // General Splitter XPath as SAP's model check accepts it
+  const split = (expr: string) => {
+    const d = fresh();
+    const sid = applyEdits(d, [{ op: 'insert_step', after: 'CallActivity_10', type: 'General Splitter', settings: { splitExprValue: expr } }], catalog)[0]!.match(/inserted (\S+)/)![1]!;
+    return validate(d).filter((i) => i.msg.includes(sid) && /split XPath/.test(i.msg)).map((i) => i.msg).join();
+  };
+  assert.match(split('/Suppliers/*'), /wildcards \(\*\) are not supported/);
+  assert.match(split('//Item[1]'), /predicates/);
+  assert.match(split('//Item/@id'), /attributes/);
+  assert.match(split('Items/Item'), /must start with \/ or \/\//);
+  assert.equal(split('//Supplier'), '');
+  assert.equal(split('{{split_xpath}}'), '', 'externalized: checked by the tenant with the configured value');
+
+  // a manifest line over 72 bytes is refused by the tenant ("line too long")
+  assert.match(validate(fresh(), { manifest: `Manifest-Version: 1.0\nImport-Package: ${'x'.repeat(100)}\n` }).map((i) => `${i.code} ${i.msg}`).join(), /MANIFEST_FORMAT .*line 2 longer than 72 bytes/);
+  assert.deepEqual(validate(fresh(), { manifest: 'Manifest-Version: 1.0\r\nImport-Package: a,\r\n b\r\n\r\n' }).filter((i) => i.code === 'MANIFEST_FORMAT'), []);
+
+  // an asynchronous SAP proxy on SOAP 1.x: hint at SAP RM
+  const soap = fresh();
+  const rr = applyEdits(soap, [{ op: 'insert_step', after: 'CallActivity_10', type: 'Request Reply', name: 'To S4' }], catalog);
+  void rr;
+  applyEdits(soap, [{ op: 'add_adapter', step: 'To S4', type: 'ctype::AdapterVariant/cname::sap:SOAP/tp::HTTP/mp::SOAP 1.x/direction::Receiver', settings: { address: 'https://s4.example.com/sap/bc/srt/xip/sap/bp/100/x/y' } }], catalog);
+  assert.match(validate(soap).map((i) => `${i.code} ${i.msg}`).join(), /SOAP_RM .*asynchronous SAP proxy.*"SAP RM"/);
 });
 
 test('validate: allowed headers separated by commas', () => {
@@ -633,10 +685,17 @@ test('local integration processes: add, steps inside, Process Call and Looping P
   assert.equal(readProps(local).processType, 'directCall');
   assert.equal(readProps(local).cmdVariantUri, 'ctype::FlowElementVariant/cname::LocalIntegrationProcess/version::1.1.3');
   assert.deepEqual(box(`Participant_${pid}`), [250, 340, 540, 220], 'below the main pool (bottom 280) + 60, same size as the designer');
-  assert.deepEqual(validate(doc), []);
+  // a new local process is empty until a step goes in: allowed while editing, refused by cpi_push (WORK_IN_PROGRESS)
+  assert.deepEqual(validate(doc).map((i) => i.code), ['EMPTY_PROCESS']);
+  assert.ok(WORK_IN_PROGRESS.has('EMPTY_PROCESS'));
+
+  // an empty Content Modifier does not count as a step (SAP: "cannot have an empty sequence")
+  const emptyCm = parseIflw(serializeIflw(doc));
+  applyEdits(emptyCm, [{ op: 'insert_step', after: 'Start Enrich order', type: 'Content Modifier' }], catalog);
+  assert.match(validate(emptyCm).map((i) => `${i.code} ${i.msg}`).join(), /EMPTY_PROCESS .*only steps are Content Modifiers without headers, properties or body/);
 
   applyEdits(doc, [
-    { op: 'insert_step', after: 'Start Enrich order', type: 'Content Modifier', name: 'Add details' },
+    { op: 'insert_step', after: 'Start Enrich order', type: 'Content Modifier', name: 'Add details', headers: [{ name: 'Enriched', value: 'yes' }] },
     { op: 'insert_step', after: 'StartEvent_2', type: 'Process Call', name: 'Call enrich', process: 'Enrich order' },
     { op: 'insert_step', after: 'Call enrich', type: 'Looping Process Call', name: 'Repeat enrich', process: pid, loop: { condition: "${property.more} = 'true'", max: 5 } },
   ], catalog);

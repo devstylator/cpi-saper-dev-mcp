@@ -23,6 +23,35 @@ export class Declined extends Error {}
 export const UNATTENDED_WARNING = 'unattendedTestMode is on (TEST ONLY): the agent changes, versions and deploys without ' +
   'asking the user. Not for real development: turn it off in the configuration when testing is done.';
 
+/** Answers faster than this cannot come from a person: the client declined without showing the question */
+const NOBODY_ANSWERS_THAT_FAST_MS = 400;
+
+/**
+ * Show a form to the user and wait for the answer, at most timeouts.dialogSeconds (the MCP SDK's default, 60 s, was
+ * too short: a push failed with "Request timed out" while the dialog was open or not shown, tester report).
+ * Returns the answer; a timeout or a decline nobody could have given becomes a Declined with the real reason.
+ */
+export async function askUser(server: McpServer, config: Config, params: { message: string; requestedSchema: Record<string, unknown> },
+  what: string): Promise<{ action: string; content?: Record<string, unknown> }> {
+  const started = Date.now();
+  let r: { action: string; content?: Record<string, unknown> };
+  try {
+    r = await server.server.elicitInput({ mode: 'form', ...params } as Parameters<typeof server.server.elicitInput>[0],
+      { timeout: config.timeouts.dialogSeconds * 1000 }) as typeof r;
+  } catch (e) {
+    if (/timed out/i.test((e as Error).message)) {
+      throw new Declined(`the dialog was not answered within ${config.timeouts.dialogSeconds} s (or the client did not show it): ${what} was not done. ` +
+        'Ask the user to look for the dialog and try again; "timeouts.dialogSeconds" in the configuration sets the time');
+    }
+    throw e;
+  }
+  if (r.action !== 'accept' && Date.now() - started < NOBODY_ANSWERS_THAT_FAST_MS) {
+    throw new Declined(`the client answered "${r.action}" at once, without showing the question to the user: ${what} was not done. ` +
+      'Known in the Claude Code VS Code extension\'s chat panel: set "claudeCode.useTerminal" in VS Code, or use Claude Code in a terminal or another client');
+  }
+  return r;
+}
+
 /**
  * Ask the user to confirm an action through MCP elicitation when the configuration lists it in "confirm".
  * The question goes to the user, not to the agent. Clients that cannot ask (no elicitation capability) are refused
@@ -38,11 +67,7 @@ export async function confirmAction(server: McpServer, config: Config, action: C
       '(no MCP elicitation support). Use a client that supports it (for example Claude Code 2.1.76 or later, or VS Code), ' +
       `or remove "${action}" from "confirm" if you accept changes without a question.`);
   }
-  const r = await server.server.elicitInput({
-    mode: 'form',
-    message,
-    requestedSchema: { type: 'object', properties: fields, required: [] },
-  });
+  const r = await askUser(server, config, { message, requestedSchema: { type: 'object', properties: fields, required: [] } }, action);
   if (r.action === 'accept') return r.content ?? {};
   throw new Declined(r.action === 'decline' ? `the user declined: ${action} was not done` : `the user closed the question without deciding: ${action} was not done`);
 }

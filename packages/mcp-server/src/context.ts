@@ -62,6 +62,7 @@ export function tenantRuntime(config: Config, name?: string): { tenant: TenantCo
  * "/http" + path), or a runner on another tenant (its URL, called with that tenant's own key)
  */
 export function scriptRunnerOf(tenant: TenantConfig): { url: string; client: CpiClient; where: string } {
+  if (tenant.scriptRunnerError) throw new Error(`script_run is off: ${tenant.scriptRunnerError}. Fix it in the configuration; the other tools work as usual`);
   const r = tenant.scriptRunner;
   if (!r) throw new Error(`tenant "${tenant.name}" has no "scriptRunner" configured (the script runner iFlow: its path on this tenant, or the URL and key of a runner on another tenant)`);
   if (r.on === 'other tenant') return { url: r.url, client: clientFor(r.key), where: `runner on another tenant (${new URL(r.url).host})` };

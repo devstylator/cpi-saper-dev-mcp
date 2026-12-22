@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { unzipSync } from 'fflate';
-import { parseIflw, type Document } from './iflow/model.js';
+import { manifestHeaders, parseIflw, type Document } from './iflow/model.js';
 
 const RESOURCES = join('src', 'main', 'resources');
 const FLOWS = join(RESOURCES, 'scenarioflows', 'integrationflow');
@@ -16,6 +16,8 @@ export interface LocatedIflow {
   /** paths below src/main/resources, "/"-separated */
   resourceFiles?: Set<string>;
   declaredParameters?: Set<string>;
+  /** text of META-INF/MANIFEST.MF, when the folder has one */
+  manifest?: string;
 }
 
 function walk(dir: string): string[] {
@@ -59,6 +61,7 @@ export function locateIflow(target: string, workspace: string): LocatedIflow {
     resourceFiles: new Set(walk(res).map((f) => posix(relative(res, f)))),
     // no parameters.propdef (a new iFlow): nothing is declared, so every {{name}} is reported
     declaredParameters: new Set(existsSync(propdef) ? [...readFileSync(propdef, 'utf8').matchAll(/<name>([^<]*)<\/name>/g)].map((m) => m[1]!) : []),
+    ...(existsSync(join(dir, 'META-INF', 'MANIFEST.MF')) ? { manifest: readFileSync(join(dir, 'META-INF', 'MANIFEST.MF'), 'utf8') } : {}),
   };
 }
 
@@ -213,8 +216,18 @@ export function unzipEntries(zip: Uint8Array): Record<string, Uint8Array> {
 }
 
 // .prop files carry a "#<date>" comment the tenant rewrites on every export
+// .prop: timestamp comments ignored; MANIFEST.MF: compared by its headers, so line wrapping, line endings and the
+// trailing empty lines the tenant adds after a push do not count as changes (tester report)
 const comparable = (name: string, data: Uint8Array) =>
-  name.endsWith('.prop') ? Buffer.from(data).toString('utf8').split('\n').filter((l) => !l.startsWith('#')).join('\n') : Buffer.from(data);
+  name.endsWith('.prop') ? Buffer.from(data).toString('utf8').split('\n').filter((l) => !l.startsWith('#')).join('\n')
+    : name === 'META-INF/MANIFEST.MF' ? manifestHeaders(Buffer.from(data).toString('utf8')).map((h) => h.trimEnd()).join('\n')
+      : Buffer.from(data);
+
+/** Whether two manifests differ in more than their Bundle-Version (the version a push sets itself) */
+export function manifestChangedBeyondVersion(a: string, b: string): boolean {
+  const norm = (m: string) => manifestHeaders(m).map((h) => h.trimEnd()).filter((h) => !/^Bundle-Version:/.test(h)).join('\n');
+  return norm(a) !== norm(b);
+}
 
 /** Files added, changed or removed in a local folder compared with a pulled zip ("/"-separated paths) */
 export function localChanges(dir: string, zip: Uint8Array): string[] {

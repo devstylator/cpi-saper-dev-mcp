@@ -65,7 +65,8 @@ test('invalid values are reported with their path', () => {
 });
 
 test('script runner only on development tenants; defaultTenant must exist', () => {
-  assert.throws(() => loadConfig(project({ tenants: { t: { apiKey: 'k', scriptRunner: '/v2/test/script' } } })), /scriptRunner: only allowed/);
+  // a wrong scriptRunner switches off script_run only (tester report: one bad optional field disabled every tool)
+  assert.match(loadConfig(project({ tenants: { t: { apiKey: 'k', scriptRunner: '/v2/test/script' } } })).tenants.t!.scriptRunnerError ?? '', /scriptRunner: only allowed/);
   assert.throws(() => loadConfig(project({ defaultTenant: 'x', tenants: { t: { apiKey: 'k' } } })), /defaultTenant: "x"/);
   assert.throws(() => loadConfig(project('{ not json')), /not valid JSON/);
 });
@@ -78,12 +79,14 @@ test('scriptRunner: a path on this tenant (as before, or as an object), or the U
   const other = runner({ url: 'https://demo.example.com/http/v2/test/script/', key: 'keys/demo-runtime.json' });
   assert.equal(other?.on, 'other tenant');
   assert.ok(other?.on === 'other tenant' && other.url === 'https://demo.example.com/http/v2/test/script' && /\/\.cpi\/keys\/demo-runtime\.json$/.test(other.key), 'url without trailing slash, key next to the configuration');
-  assert.throws(() => runner({ url: 'https://demo.example.com/http/x' }), /"url" needs "key"/);
-  assert.throws(() => runner({ path: '/x', key: 'k.json' }), /"key" goes with "url"/);
-  assert.throws(() => runner({ path: '/x', url: 'https://demo.example.com/http/x', key: 'k' }), /give either "path"/);
-  assert.throws(() => runner({}), /give either "path"/);
-  assert.throws(() => runner({ url: 'http://demo.example.com/http/x', key: 'k' }), /scriptRunner/);
-  assert.throws(() => runner({ url: 'https://demo.example.com/http/x', key: 'k', password: 'p' }), /scriptRunner/);
+  const error = (r: unknown) => { const t = loadConfig(project(dev(r))).tenants.t!; assert.equal(t.scriptRunner, undefined); return t.scriptRunnerError ?? ''; };
+  assert.match(error({ url: 'https://demo.example.com/http/x' }), /"url" needs "key"/);
+  assert.match(error({ path: '/x', key: 'k.json' }), /"key" goes with "url"/);
+  assert.match(error({ path: '/x', url: 'https://demo.example.com/http/x', key: 'k' }), /give either "path"/);
+  assert.match(error({}), /give either "path"/);
+  assert.match(error({ url: 'http://demo.example.com/http/x', key: 'k' }), /tenants\.t\.scriptRunner: expected a path/);
+  assert.match(error({ url: 'https://demo.example.com/http/x', key: 'k', password: 'p' }), /tenants\.t\.scriptRunner: expected a path/);
+  assert.match(error(42), /tenants\.t\.scriptRunner: expected a path/);
 });
 
 test('selectTenant: named, default, or a clear error', () => {

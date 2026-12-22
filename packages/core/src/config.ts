@@ -17,18 +17,21 @@ const TenantSchema = z.object({
   allowedPackages: z.array(z.string().min(1)).min(1).optional(),
   // the script runner iFlow: its path on this tenant ("/v2/test/script"), or an object: { "path" } on this tenant,
   // or { "url", "key" } on another tenant (e.g. a separate trial), so script runs stay off this tenant's runtime
-  scriptRunner: z.union([
-    z.string().startsWith('/'),
-    z.object({
-      path: z.string().startsWith('/').optional(),
-      url: z.string().startsWith('https://').optional(),
-      key: z.string().min(1).optional(),
-    }).strict(),
-  ]).optional(),
+  // checked by itself below (RunnerSchema): a mistake here switches off script_run only, not every tool (tester report)
+  scriptRunner: z.unknown().optional(),
   guidelines: z.enum(['block', 'warn', 'off']).default('warn'),
   login: z.enum(['client', 'user']).default('client'),
   loginPort: z.number().int().min(1024).max(65535).default(8765),
 }).strict();
+
+const RunnerSchema = z.union([
+  z.string().startsWith('/'),
+  z.object({
+    path: z.string().startsWith('/').optional(),
+    url: z.string().startsWith('https://').optional(),
+    key: z.string().min(1).optional(),
+  }).strict(),
+]);
 
 const ConfigSchema = z.object({
   defaultTenant: z.string().optional(),
@@ -41,7 +44,10 @@ const ConfigSchema = z.object({
   catalog: z.string().optional(),
   output: z.object({ maxChars: z.number().int().positive().default(20000) }).strict().default({ maxChars: 20000 }),
   redact: z.array(z.string().min(1)).default([]),
-  timeouts: z.object({ deploySeconds: z.number().int().positive().default(180) }).strict().default({ deploySeconds: 180 }),
+  timeouts: z.object({
+    deploySeconds: z.number().int().positive().default(180),
+    dialogSeconds: z.number().int().positive().default(600),
+  }).strict().default({ deploySeconds: 180, dialogSeconds: 600 }),
   versioning: z.object({ rules: z.string().optional() }).strict().default({}),
   unattendedTestMode: z.boolean().default(false),
   recheckBeforeUpload: z.boolean().default(true),
@@ -67,6 +73,8 @@ export interface TenantConfig {
   /** undefined = all packages */
   allowedPackages?: string[];
   scriptRunner?: ScriptRunnerConfig;
+  /** why the configured scriptRunner cannot be used; only script_run is affected */
+  scriptRunnerError?: string;
   guidelines: 'block' | 'warn' | 'off';
   /** client: the service key's technical client (client credentials); user: the user logs in (cpi_login) */
   login: 'client' | 'user';
@@ -89,7 +97,8 @@ export interface Config {
   catalog?: string;
   output: { maxChars: number };
   redact: string[];
-  timeouts: { deploySeconds: number };
+  /** deploySeconds: how long cpi_deploy waits; dialogSeconds: how long a confirmation or version dialog stays open */
+  timeouts: { deploySeconds: number; dialogSeconds: number };
   /** rules: own versioning rules file (else the bundled default) */
   versioning: { rules?: string };
   /**
@@ -154,18 +163,24 @@ export function parseConfig(raw: unknown, path: string, { cwd = process.cwd(), h
   const problems: string[] = [];
   const tenants: Record<string, TenantConfig> = {};
   for (const [name, t] of Object.entries(c.tenants)) {
-    if (t.scriptRunner && t.role !== 'development') problems.push(`tenants.${name}.scriptRunner: only allowed with role "development"`);
     let runner: ScriptRunnerConfig | undefined;
-    const r = t.scriptRunner;
-    if (typeof r === 'string') runner = { on: 'this tenant', path: r };
-    else if (r) {
+    let runnerError: string | undefined;
+    if (t.scriptRunner !== undefined) {
       const where = `tenants.${name}.scriptRunner`;
-      if ((r.path === undefined) === (r.url === undefined)) problems.push(`${where}: give either "path" (the runner on this tenant) or "url" and "key" (a runner on another tenant)`);
-      else if (r.path !== undefined) {
-        if (r.key !== undefined) problems.push(`${where}: "key" goes with "url"; a runner on this tenant ("path") is called with runtimeKey`);
-        else runner = { on: 'this tenant', path: r.path };
-      } else if (r.key === undefined) problems.push(`${where}: "url" needs "key", the service key (plan integration-flow) of the tenant the runner runs on`);
-      else runner = { on: 'other tenant', url: r.url!.replace(/\/+$/, ''), key: abs(r.key) };
+      const parsed = RunnerSchema.safeParse(t.scriptRunner);
+      const r = parsed.success ? parsed.data : undefined;
+      if (!parsed.success) {
+        runnerError = `${where}: expected a path ("/v2/test/script"), { "path": "/..." } or { "url": "https://...", "key": "keys/....json" } (${parsed.error.issues.map((i) => `${i.path.join('.') || 'value'}: ${i.message}`).join('; ')})`;
+      } else if (t.role !== 'development') runnerError = `${where}: only allowed with role "development"`;
+      else if (typeof r === 'string') runner = { on: 'this tenant', path: r };
+      else if (r) {
+        if ((r.path === undefined) === (r.url === undefined)) runnerError = `${where}: give either "path" (the runner on this tenant) or "url" and "key" (a runner on another tenant)`;
+        else if (r.path !== undefined) {
+          if (r.key !== undefined) runnerError = `${where}: "key" goes with "url"; a runner on this tenant ("path") is called with runtimeKey`;
+          else runner = { on: 'this tenant', path: r.path };
+        } else if (r.key === undefined) runnerError = `${where}: "url" needs "key", the service key (plan integration-flow) of the tenant the runner runs on`;
+        else runner = { on: 'other tenant', url: r.url!.replace(/\/+$/, ''), key: abs(r.key) };
+      }
     }
     tenants[name] = {
       name,
@@ -176,6 +191,7 @@ export function parseConfig(raw: unknown, path: string, { cwd = process.cwd(), h
       deploy: t.deploy,
       ...(t.allowedPackages !== undefined && { allowedPackages: t.allowedPackages }),
       ...(runner !== undefined && { scriptRunner: runner }),
+      ...(runnerError !== undefined && { scriptRunnerError: runnerError }),
       guidelines: t.guidelines,
       login: t.login,
       loginPort: t.loginPort,

@@ -11,6 +11,28 @@ before 1.0, names and behaviour may still change between versions.
   integration-flow service key>" }`, so script runs stay off the development tenant (for example on a separate
   trial). The path form (`"/v2/test/script"`, also `{ "path": … }`) keeps running on the tenant itself.
   `cpi_tenants` and `script_run` (`ranOn`) show where scripts run.
+- `iflow_edit` `declareParameters`: declares every `{{name}}` the iFlow uses but `parameters.propdef` lacks.
+- `iflow_validate`: General Splitter XPaths SAP's model check refuses (not starting with `/`, predicates, attributes,
+  wildcards); local integration processes without a step that does something (Start -> End, or only empty Content
+  Modifiers), allowed while editing but refused by `cpi_push`; manifest lines over 72 bytes; a hint at the "SAP RM"
+  SOAP variant for asynchronous SAP proxies (`/sap/bc/srt/xip/`).
+- Setting `timeouts.dialogSeconds` (default 600): how long a confirmation or version dialog may stay open.
+
+### Fixed
+
+- Adding a script collection reference rewrote `META-INF/MANIFEST.MF` with unwrapped long lines, and the tenant
+  refused the push ("line too long"). The manifest is now written in JAR format (72 bytes per line, CRLF).
+- After a push the local manifest differed from the tenant's (its line endings and trailing empty line), so the next
+  pull saw a local change; the tenant's manifest is now taken over, and manifest changes other than the version are
+  listed in the push's `files`.
+- A Groovy Script 2.x step with a script from a collection pointed to the script without `v2/`, and failed at
+  runtime ("Script file not found"); it now gets `v2/<name>` (the script lives under `script/v2/` of the collection),
+  and `iflow_validate` reports existing steps without it.
+- Dialogs timed out after the MCP SDK's 60 seconds (`Request timed out`); a dialog that is not answered, or that the
+  client declines without showing it, now ends with that reason, and the audit log names the step a push failed in.
+- `iflow_edit` warned about parameters that the same call had just declared (a timer schedule).
+- A mistake in `scriptRunner` made the whole configuration invalid; it now switches off `script_run` only, and
+  `cpi_tenants` shows the error.
 
 ## 0.9.0-beta.5 (2026-11-12)
 

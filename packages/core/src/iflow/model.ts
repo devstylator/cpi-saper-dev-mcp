@@ -251,22 +251,51 @@ export function scriptCollectionRefs(doc: Document): Array<{ step: string; colle
   });
 }
 
+/** The manifest's headers as logical lines (continuation lines joined), without empty lines */
+export function manifestHeaders(manifest: string): string[] {
+  return manifest.replace(/\r\n/g, '\n').replace(/\n /g, '').split('\n').filter((l) => l.trim() !== '');
+}
+
+/**
+ * A manifest in JAR format, as the tenant writes it and requires ("line too long" otherwise, measured): at most 72
+ * bytes per line, continuation lines start with one space, CRLF line endings, an empty line at the end.
+ */
+export function formatManifest(headers: string[]): string {
+  const out: string[] = [];
+  for (const header of headers) {
+    let line = '';
+    let limit = 72;
+    for (const ch of header) {
+      if (Buffer.byteLength(line + ch, 'utf8') > limit) { out.push(line); line = ' '; limit = 72; }
+      line += ch;
+    }
+    out.push(line);
+  }
+  return `${out.join('\r\n')}\r\n\r\n`;
+}
+
+/** Lines of a manifest longer than the 72 bytes the tenant accepts (1-based line numbers) */
+export function manifestLongLines(manifest: string): number[] {
+  return manifest.replace(/\r\n/g, '\n').split('\n').flatMap((l, i) => (Buffer.byteLength(l, 'utf8') > 72 ? [i + 1] : []));
+}
+
 /**
  * The iFlow manifest with one Require-Capability entry per script collection its steps use, in the form the designer
  * writes (scriptcollection.<Id>;resolution:=optional;bundleType:String="ScriptCollection";source:String="reference");
- * other capabilities stay. Lines are written unwrapped: the tenant wraps them itself.
+ * other capabilities stay. Written in JAR format (formatManifest): unlike script collections, an iFlow upload with an
+ * unwrapped long line is refused ("line too long", seen in a tester report).
  */
 export function withCollectionRequirements(manifest: string, collections: string[]): string {
-  const flat = manifest.replace(/\r?\n /g, '');
-  const line = flat.match(/^Require-Capability:\s*(.*)$/m);
+  const headers = manifestHeaders(manifest);
+  const at = headers.findIndex((h) => /^Require-Capability:/.test(h));
   // split on commas outside quotes
-  const entries = (line?.[1] ?? '').match(/(?:[^,"]|"[^"]*")+/g)?.map((x) => x.trim()).filter(Boolean) ?? [];
+  const entries = (at >= 0 ? headers[at]!.replace(/^Require-Capability:\s*/, '') : '').match(/(?:[^,"]|"[^"]*")+/g)?.map((x) => x.trim()).filter(Boolean) ?? [];
   const others = entries.filter((e) => !e.startsWith('scriptcollection.'));
   const wanted = [...new Set(collections)].sort().map((id) => `scriptcollection.${id};resolution:=optional;bundleType:String="ScriptCollection";source:String="reference"`);
   const all = [...others, ...wanted];
-  const header = all.length ? `Require-Capability: ${all.join(',')}` : '';
-  if (line) return header ? flat.replace(line[0], header) : flat.replace(/^Require-Capability:.*\n?/m, '');
-  return header ? `${flat.replace(/\s*$/, '')}\n${header}\n\n` : flat;
+  const header = all.length ? `Require-Capability: ${all.join(',')}` : undefined;
+  if (at >= 0) { if (header) headers[at] = header; else headers.splice(at, 1); } else if (header) headers.push(header);
+  return formatManifest(headers);
 }
 
 /** Files under src/main/resources that steps point to (scripts, mappings, XSLT, ...) */

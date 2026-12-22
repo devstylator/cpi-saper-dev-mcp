@@ -25,7 +25,7 @@ export function describeConfig(config: Config) {
       role: t.role,
       deploy: t.deploy,
       allowedPackages: t.allowedPackages ?? 'all',
-      scriptRunner: !t.scriptRunner ? null
+      scriptRunner: t.scriptRunnerError ? { error: t.scriptRunnerError, affects: 'script_run only' } : !t.scriptRunner ? null
         : t.scriptRunner.on === 'this tenant' ? { on: 'this tenant', path: t.scriptRunner.path, key: 'runtimeKey' }
           : { on: 'other tenant', url: t.scriptRunner.url, key: checkServiceKey(t.scriptRunner.key) },
       guidelines: t.guidelines,

@@ -4,7 +4,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   modelCheck, createIflow, deleteIflow, getScriptCollection, deployErrorList, DEPLOY_CHECKS, deployIflow, describe, designLocks, downloadIflow, getIflow, iflowFromZip, localChanges, readChangelog,
-  IFLOW_ID, resolvePackage, runGuidelines, runtimeError, undeployIflow, uploadIflow, validate, withVersion, zipChanges, zipFolder, zipVersion,
+  IFLOW_ID, manifestChangedBeyondVersion, resolvePackage, unzipEntries, runGuidelines, runtimeError, undeployIflow, uploadIflow, validate, withVersion, zipChanges, zipFolder, zipVersion,
   type Config, type CpiClient, type GuidelineFinding, type TenantConfig,
 } from '@cpi-saper-dev-mcp/core';
 import { context, localIflow, stepNamesFor, tenantApi, type ToolContext } from '../context.js';
@@ -212,6 +212,8 @@ export function registerTenantWriteTools(server: McpServer) {
       if (ctx instanceof Error) return toolError(ctx);
       const api = tenantApi(ctx.config, tenantName);
       let id = iflow;
+      // which step a failure happened in, for the audit log (tester report: a timeout could not be placed)
+      let phase = 'local checks';
       try {
         const local = pulledIflow(ctx, iflow, api.tenant);
         id = local.pulled.state.iflowId;
@@ -220,20 +222,34 @@ export function registerTenantWriteTools(server: McpServer) {
         const errors = issues.filter((i) => i.severity === 'error' && !DEPLOY_CHECKS.has(i.code));
         const deployWillFail = issues.filter((i) => i.severity === 'error' && DEPLOY_CHECKS.has(i.code)).map((i) => i.msg);
         if (errors.length) throw new Error(`not pushed: the local iFlow has errors (iflow_validate):\n${errors.map((i) => `  ${i.code} ${i.msg}`).join('\n')}`);
-        // the version number (MANIFEST Bundle-Version) is set by the push itself: not a local change
-        const files = localChanges(local.dir, local.pulled.zip).filter((f) => f !== 'META-INF/MANIFEST.MF');
+        // the version number (MANIFEST Bundle-Version) is set by the push itself: a manifest that differs only there is
+        // not a local change; any other manifest change (e.g. Require-Capability) is listed and uploaded
+        const mfPath = join(local.dir, 'META-INF', 'MANIFEST.MF');
+        const pulledMf = unzipEntries(local.pulled.zip)['META-INF/MANIFEST.MF'];
+        const files = localChanges(local.dir, local.pulled.zip).filter((f) => f !== 'META-INF/MANIFEST.MF'
+          || !pulledMf || !existsSync(mfPath) || manifestChangedBeyondVersion(Buffer.from(pulledMf).toString('utf8'), readFileSync(mfPath, 'utf8')));
         if (!files.length) return toolResult({ iflow: id, pushed: false, reason: 'no local changes since the last pull or push' });
+        phase = 'tenant checks';
         await assertNotLocked(api.client, id);
         const current = await assertTenantUnchanged(api.client, id, local.pulled.zip);
 
+        phase = 'version dialog';
         const p = proposal(zipVersion(current), describe(iflowFromZip(local.pulled.zip), { maxLen: 0 }), describe(local.doc, { maxLen: 0 }));
         const v = await askVersion(server, ctx.config, api.tenant,
           `Push ${id} to tenant "${api.tenant.name}"${api.tenant.label ? ` (${api.tenant.label})` : ''} as a new version?\nChanged files: ${files.join(', ')}`,
           p, { version, comment });
+        phase = 're-check before upload';
         await recheckBeforeUpload(ctx.config, id, current, { download: () => downloadIflow(api.client, id), locked: lockOf(api.client, id) });
+        phase = 'upload';
         await uploadIflow(api.client, id, withVersion(zipFolder(local.dir), v.version), v.comment);
+        phase = 'after upload';
         const info = await getIflow(api.client, id);
-        ctx.workspace.updatePulledState(api.tenant.name, { iflowId: id, packageId: info.packageId, version: v.version }, await downloadIflow(api.client, id), local.dir);
+        const after = await downloadIflow(api.client, id);
+        // the tenant's manifest (new Bundle-Version, its own line endings) becomes the local one, so the next pull or
+        // push does not see a change that is none (tester report)
+        const tenantMf = unzipEntries(after)['META-INF/MANIFEST.MF'];
+        if (tenantMf) writeFileSync(mfPath, tenantMf);
+        ctx.workspace.updatePulledState(api.tenant.name, { iflowId: id, packageId: info.packageId, version: v.version }, after, local.dir);
         const rec = recordVersion(ctx, api.tenant, 'cpi_push', id, info.packageId, v, local.dir);
         // SAP's model check on the uploaded version: catches what the local validation does not know yet
         let modelErrors: string[] | undefined;
@@ -255,7 +271,10 @@ export function registerTenantWriteTools(server: McpServer) {
             : 'deploy it with cpi_deploy when it should run',
         });
       } catch (e) {
-        if (!(e instanceof Declined)) audit(ctx.config, { tenant: api.tenant.name, tool: 'cpi_push', artifact: id, result: `refused: ${(e as Error).message.split('\n')[0]}` });
+        // the user's own "no" is not logged; anything else is, with the step it happened in
+        if (!(e instanceof Declined) || !/^the user (declined|closed)/.test((e as Error).message)) {
+          audit(ctx.config, { tenant: api.tenant.name, tool: 'cpi_push', artifact: id, result: `refused in ${phase}: ${(e as Error).message.split('\n')[0]}` });
+        }
         return toolError(e);
       }
     },

@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import {
-  collectionScripts, downloadScriptCollection, getScriptCollection, scriptCollectionRefs, withCollectionRequirements,
+  collectionScripts, downloadScriptCollection, getScriptCollection, manifestHeaders, manifestLongLines, scriptCollectionRefs, withCollectionRequirements,
   type CpiClient, type Document, type Issue, type LocatedIflow,
 } from '@cpi-saper-dev-mcp/core';
 
@@ -18,7 +18,8 @@ export function syncCollectionRequirements(located: LocatedIflow, doc: Document)
   // nothing to do for an iFlow that never used a collection
   if (!ids.length && !/scriptcollection\./.test(old)) return false;
   const next = withCollectionRequirements(old, ids);
-  if (next.replace(/\r?\n /g, '') === old.replace(/\r?\n /g, '')) return false;
+  // unchanged headers and already in JAR format: leave the file alone
+  if (next === old || (manifestHeaders(next).join('\n') === manifestHeaders(old).join('\n') && !manifestLongLines(old).length)) return false;
   writeFileSync(mf, next);
   return true;
 }

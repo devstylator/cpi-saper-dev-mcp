@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  applyEdits, DEPLOY_CHECKS, describe, setParams, type EditEffects, diffIflows, findElement, groovyVersionOf, mappingText, parseIflw, readMapping,
+  applyEdits, DEPLOY_CHECKS, WORK_IN_PROGRESS, describe, setParams, type EditEffects, diffIflows, findElement, groovyVersionOf, mappingText, parseIflw, readMapping,
   resourceRefs, runScript, runXslt, scriptCollectionRefs, selectTenant, serializeIflw, validate, type EditOp,
 } from '@cpi-saper-dev-mcp/core';
 import { catalogOf, context, localIflow, scriptRunnerOf, type ToolContext } from '../context.js';
@@ -164,21 +164,31 @@ export function registerEditCheckTools(server: McpServer) {
         iflow: iflowArg,
         operations: z.array(operation).min(1),
         dryRun: z.boolean().default(false).describe('Show the result without writing the file'),
+        declareParameters: z.boolean().default(false).describe('Declare every {{name}} the iFlow uses but parameters.propdef lacks (type xsd:string, empty value), instead of a separate params_set'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ iflow, operations, dryRun }) => {
+    async ({ iflow, operations, dryRun, declareParameters }) => {
       try {
         const ctx = await context(server);
-        const { located, doc } = localIflow(ctx, iflow);
+        const { located: found, doc } = localIflow(ctx, iflow);
+        let located = found;
         const before = parseIflw(serializeIflw(doc));
         const known = new Set(validate(before, located).map((i) => `${i.code} ${i.msg}`));
         const effects: EditEffects = { params: [] };
         const log = applyEdits(doc, operations as EditOp[], catalogOf(ctx.config), effects);
-        if (effects.params.length && !located.dir) throw new Error('a timer schedule is externalized into parameters.prop: edit the iFlow folder, not a loose .iflw');
+        if (declareParameters) {
+          const known = new Set([...(located.declaredParameters ?? []), ...effects.params.map((p) => p.name)]);
+          for (const [, name] of serializeIflw(doc).matchAll(/\{\{([^{}]+)\}\}/g)) {
+            if (!known.has(name!)) { known.add(name!); effects.params.push({ name: name!, value: '', type: 'xsd:string', description: '' }); }
+          }
+        }
+        if (effects.params.length && !located.dir) throw new Error('parameters go to parameters.prop and parameters.propdef: edit the iFlow folder, not a loose .iflw');
+        // what this call declares counts as declared in the checks below (tester report: a stale UNDECLARED_PARAMETER)
+        if (effects.params.length) located = { ...located, declaredParameters: new Set([...(located.declaredParameters ?? []), ...effects.params.map((p) => p.name)]) };
         const issues = validate(doc, located).filter((i) => !known.has(`${i.code} ${i.msg}`));
         const filesToCreate = issues.filter((i) => i.code === 'MISSING_RESOURCE').map((i) => i.msg.replace(/^.* -> /, ''));
-        const blocking = issues.filter((i) => i.severity === 'error' && i.code !== 'MISSING_RESOURCE' && !DEPLOY_CHECKS.has(i.code));
+        const blocking = issues.filter((i) => i.severity === 'error' && i.code !== 'MISSING_RESOURCE' && !DEPLOY_CHECKS.has(i.code) && !WORK_IN_PROGRESS.has(i.code));
         // still open after this batch (not only new ones): what a deploy would refuse
         const beforeDeploy = validate(doc, located).filter((i) => DEPLOY_CHECKS.has(i.code)).map((i) => `${i.severity === 'error' ? '' : '(probably) '}${i.msg}`);
         if (blocking.length) {
@@ -199,7 +209,8 @@ export function registerEditCheckTools(server: McpServer) {
           ...(beforeDeploy.length ? { beforeDeploy } : {}),
           ...(manifest ? { manifest: 'META-INF/MANIFEST.MF: Require-Capability updated for the script collections used' } : {}),
           ...(paramChanges.length ? { parameters: paramChanges.map((c) => c.replace(/ = <row>.*$/, ' = (schedule table)')) } : {}),
-          warnings: [...issues.filter((i) => i.severity === 'warning' && !DEPLOY_CHECKS.has(i.code)).map((i) => `${i.code} ${i.msg}`), ...collections],
+          warnings: [...issues.filter((i) => i.severity === 'warning' && !DEPLOY_CHECKS.has(i.code)).map((i) => `${i.code} ${i.msg}`), ...collections,
+            ...validate(doc, located).filter((i) => WORK_IN_PROGRESS.has(i.code)).map((i) => `${i.code} ${i.msg} (cpi_push refuses this until it is fixed)`)],
         });
       } catch (e) {
         return toolError(e);

@@ -308,3 +308,31 @@ test('cpi_tenants shows where scripts run: this tenant, or another tenant with i
   assert.equal(runner('b').url, 'https://demo.example.com/http/v2/test/script');
   assert.equal(runner('b').key.status, 'missing');
 });
+
+test('iflow_edit: what the call declares is not reported as undeclared; declareParameters declares the rest', async () => {
+  const { cpSync } = await import('node:fs');
+  const root = projectWithConfig();
+  const ws = join(root, 'ws');
+  cpSync(fileURLToPath(new URL('../../core/test/fixtures/empty', import.meta.url)), join(ws, 'PKG', 'Flow'), { recursive: true });
+  writeFileSync(join(root, '.cpi', 'config.json'), JSON.stringify({ workspace: '../ws', tenants: { t: { apiKey: 'keys/api.json' } } }));
+  const client = await connect(root, [root]);
+  try {
+    const edit = async (args: Record<string, unknown>) => {
+      const r = await client.callTool({ name: 'iflow_edit', arguments: { iflow: 'PKG/Flow', ...args } });
+      const text = (r.content as Array<{ text: string }>)[0]!.text;
+      assert.ok(!r.isError, text);
+      return JSON.parse(text);
+    };
+    const timer = await edit({ operations: [{ op: 'set_start', kind: 'timer', schedule: { every: 15, unit: 'minutes' }, parameter: 'Timer_Schedule' }] });
+    assert.ok(!timer.warnings.some((w: string) => /UNDECLARED_PARAMETER \{\{Timer_Schedule\}\}/.test(w)), JSON.stringify(timer.warnings));
+    const adapter = await edit({
+      operations: [{ op: 'insert_step', after: 'StartEvent_2', type: 'Request Reply', name: 'Call' }, { op: 'add_adapter', step: 'Call', type: 'HTTP', settings: { httpAddressWithoutQuery: '{{Target_Address}}' } }],
+      declareParameters: true,
+    });
+    assert.ok(!adapter.warnings.some((w: string) => /UNDECLARED_PARAMETER/.test(w)), JSON.stringify(adapter.warnings));
+    assert.ok(adapter.parameters.some((p: string) => /Target_Address/.test(p)), JSON.stringify(adapter.parameters));
+    assert.match(readFileSync(join(ws, 'PKG', 'Flow', 'src', 'main', 'resources', 'parameters.propdef'), 'utf8'), /<name>Target_Address<\/name>/);
+  } finally {
+    await client.close();
+  }
+});
